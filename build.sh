@@ -2,7 +2,9 @@
 # 编译 appkillerd 并打包成可直接安装的 KernelSU/Magisk 模块 zip
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+# 用 pwd -W 拿 Windows 盘符路径（E:/...）：打包那段的 python 是 Windows 版，
+# 它不认 MSYS 的 /e/... —— 会拼成 \e\... 然后报 dist/appkiller-vX.zip 不存在。
+ROOT="$(cd "$(dirname "$0")" && { pwd -W 2>/dev/null || pwd; })"
 TOOLS="${DSH_TOOLS:-E:/Documents/deepseek-harness/tools}"
 NDK="${APPKILLER_NDK:-$TOOLS/ndk-r23c}"
 API="${APPKILLER_API:-26}"

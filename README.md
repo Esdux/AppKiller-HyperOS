@@ -15,7 +15,8 @@
 - **清理时间三级优先**：应用二级页单独设置 > 黑名单默认 5 分钟 > 全局 30 分钟。
 - **自定义清理时间**：全局与二级页的清理时间下拉末尾都有「自定义…」，点开输入分钟数即可，单位统一按分钟显示。
 - **控制项补全**：清理时间、清理方式、单次清理上限、清理冷却、演练模式都能在「设置 → 清理规则」直接改，改完热重载生效。
-- **三种清理方式**：`sigkill`（直接断进程）、`am kill`（先让应用自己退出再补刀）、`force stop`（杀完还阻止系统重新拉起）。可按应用、按进程单独覆盖。
+- **三种清理方式**：`sigkill`（直接断进程，同时清掉后台卡片 —— 下次打开是全新进程和主界面，等价于手动划掉）、`am kill`（先让应用自己退出再补刀）、`force stop`（杀完还阻止系统重新拉起，推送也收不到）。可按应用、按进程单独覆盖。
+- **扫描频率随屏幕切换**：亮屏 10 秒一轮，息屏满 1 分钟后降到 100 秒一轮，点亮屏幕立刻恢复。超时本来就是分钟级，息屏降频省电、亮屏不误事。
 - **force stop 压制窗口**：`am force-stop` 置的 `FLAG_STOPPED` 挡不住厂商层（joyose、powerkeeper、云控不走 AMS），所以窗口内额外压到最严待机桶 + 禁后台启动权限 + 冒头就再杀，到期自动恢复。
 - **先整体暂停再统一杀**：避免先杀主进程导致 `:push` / `:remote` 被立刻拉起，杀完再扫三轮兜底。
 - **名单体系**：硬保护 / 黑名单（强制清理）/ 白名单（豁免）/ 输入法 / persistent / 系统应用六层判定，与 Cirno 语义对齐；系统应用判定取 `uid < 10000`、App 生成清单、`pm list packages -s` 三路并集。
@@ -51,7 +52,9 @@
 | `ENABLE` | 1 | 总开关 |
 | `TIMEOUT_MIN` | 30 | 冻结多少分钟后清理，可写小数 |
 | `BLACKLIST_TIMEOUT_MIN` | 5 | 黑名单应用的清理时间 |
-| `INTERVAL_MS` | 2000 | 扫描间隔（最小 200） |
+| `INTERVAL_MS` | 10000 | 亮屏时的扫描间隔（毫秒，最小 200） |
+| `INTERVAL_SCREEN_OFF_MS` | 100000 | 息屏降频后的扫描间隔 |
+| `SCREEN_OFF_DELAY_SEC` | 60 | 息屏持续多少秒后开始降频 |
 | `KILL_MODE` | sigkill | 全局默认清理方式，可被 per-app / per-proc 覆盖 |
 | `KILL_SCOPE` | pkg | `pkg` 整个应用 / `frozen` 只清被冻结的进程 |
 | `FORCE_STOP_HOLD_MIN` | 5 | force stop 压制窗口，0 = 关闭 |
@@ -68,7 +71,7 @@ mode 取 `sigkill` / `am_kill` / `force_stop`，per-proc 另多一个 `skip`；�
 
 ## 安装
 
-1. KernelSU / Magisk 刷入 `dist/appkiller-v1.0.zip`（管理器 APK 在刷入阶段装好，不必等开机）
+1. KernelSU / Magisk 刷入 `dist/appkiller-v1.2.zip`（管理器 APK 在刷入阶段装好，不必等开机）
 2. 重启（或等 `service.sh` 拉起守护进程）
 3. 首次进 App 会弹一次 KernelSU 授权；不授权时走本地控制端口，功能仍在
 

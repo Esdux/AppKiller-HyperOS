@@ -66,6 +66,10 @@ static int      g_pkg_n = 0;
 static bgpkg_t g_bg[MAX_PKGS];
 static int     g_bg_n = 0;
 
+/* 动态扫描频率的状态：息屏起点（0 = 亮屏）与当前生效间隔 */
+static long long g_screen_off_since = 0;
+static int       g_active_interval_ms = 0;
+
 static hist_t g_hist[MAX_HISTORY];
 static int    g_hist_n = 0;
 
@@ -170,7 +174,16 @@ void cfg_defaults(void) {
     g_cfg.timeout_sec           = 30 * 60;
     g_cfg.blacklist_timeout_sec = 5 * 60;    /* 黑名单：冻结 5 分钟就杀 */
     g_cfg.force_stop_hold_sec   = 5 * 60;    /* force_stop 杀完压制 5 分钟 */
-    g_cfg.interval_ms           = 2000;
+    /* 扫描频率按屏幕状态分两档：亮屏 0.1Hz，息屏一分钟以后 0.01Hz。
+     * 息屏时没人看界面，没必要每 2 秒把 4000 多个 /proc 条目扫一遍；
+     * 但也不能停 —— 冻结超时按累计时长算，停扫等于清理停摆。 */
+    g_cfg.interval_ms             = 10000;
+    g_cfg.interval_screen_off_ms  = 100000;
+    g_cfg.screen_off_delay_sec    = 60;
+    /* 最近任务里闲置卡片清扫：默认关闭（0）。应用被系统自己杀掉时不经过
+     * kill_package，task 会一直留着，下次打开恢复旧页面；想开就设 TASK_IDLE_MIN。
+     * 默认关是因为这条会动所有应用的返回栈，先让用户按需打开。 */
+    g_cfg.task_idle_sec           = 0;
     g_cfg.active_adj            = 200;
     g_cfg.min_uid               = 1000;
     g_cfg.max_kill_per_round    = 3;
@@ -206,6 +219,10 @@ static void cfg_assign(const char *k, const char *v) {
     else if (ci_eq(k, "FORCE_STOP_HOLD_MIN"))   g_cfg.force_stop_hold_sec = (int)(atof(v) * 60.0);
     else if (ci_eq(k, "FORCE_STOP_HOLD_SEC"))   g_cfg.force_stop_hold_sec = atoi(v);
     else if (ci_eq(k, "INTERVAL_MS"))           g_cfg.interval_ms = atoi(v);
+    else if (ci_eq(k, "INTERVAL_SCREEN_OFF_MS")) g_cfg.interval_screen_off_ms = atoi(v);
+    else if (ci_eq(k, "SCREEN_OFF_DELAY_SEC"))  g_cfg.screen_off_delay_sec = atoi(v);
+    else if (ci_eq(k, "TASK_IDLE_MIN"))         g_cfg.task_idle_sec = (int)(atof(v) * 60.0);
+    else if (ci_eq(k, "TASK_IDLE_SEC"))         g_cfg.task_idle_sec = atoi(v);
     else if (ci_eq(k, "ACTIVE_ADJ"))            g_cfg.active_adj = atoi(v);
     else if (ci_eq(k, "MIN_UID"))               g_cfg.min_uid = atoi(v);
     else if (ci_eq(k, "MAX_KILL_PER_ROUND"))    g_cfg.max_kill_per_round = atoi(v);
@@ -257,6 +274,12 @@ int cfg_load(const char *moddir) {
     /* 数值兜底，避免手改配置写出危险值 */
     if (g_cfg.interval_ms < 200)          g_cfg.interval_ms = 200;
     if (g_cfg.interval_ms > 600000)       g_cfg.interval_ms = 600000;
+    if (g_cfg.interval_screen_off_ms < 200) g_cfg.interval_screen_off_ms = 200;
+    if (g_cfg.interval_screen_off_ms > 3600000) g_cfg.interval_screen_off_ms = 3600000;
+    if (g_cfg.screen_off_delay_sec < 0)   g_cfg.screen_off_delay_sec = 0;
+    if (g_cfg.screen_off_delay_sec > 3600) g_cfg.screen_off_delay_sec = 3600;
+    if (g_cfg.task_idle_sec < 0)          g_cfg.task_idle_sec = 0;
+    if (g_cfg.task_idle_sec > 86400)      g_cfg.task_idle_sec = 86400;
     if (g_cfg.timeout_sec < 0)            g_cfg.timeout_sec = 0;
     if (g_cfg.active_adj < 0)             g_cfg.active_adj = 0;
     if (g_cfg.active_adj > 1000)          g_cfg.active_adj = 1000;
@@ -693,6 +716,41 @@ int pkg_is_protected(const char *pkg) {
     return 0;
 }
 
+/* ============================ 屏幕状态 ============================ */
+
+/* 读一个只含整数的 sysfs 文件；成功返回 1，读不到返回 0 */
+static int read_sysfs_int(const char *path, int *out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    char b[32];
+    ssize_t r = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (r <= 0) return 0;
+    b[r] = '\0';
+    *out = atoi(b);
+    return 1;
+}
+
+/* 屏幕是否亮着。
+ * 先试常见 sysfs（背光亮度 0 = 灭、fb0 blank 0 = 亮、/sys/power/wakefulness 非 0 = 亮）；
+ * 这台 HyperOS 设备三个都没有，只能问 PowerManager：mWakefulness=Awake 为亮，
+ * Dozing / Asleep 为灭。每轮 fork 一次 dumpsys 约几十毫秒，扫描间隔本身是秒级，
+ * 占比可以忽略；读不到时按「亮屏」处理，宁可多扫也不要长期误降频。 */
+static int screen_is_on(void) {
+    int v;
+    if (read_sysfs_int("/sys/class/leds/lcd-backlight/brightness", &v)) return v > 0;
+    if (read_sysfs_int("/sys/class/graphics/fb0/blank", &v)) return v == 0;
+    if (read_sysfs_int("/sys/power/wakefulness", &v)) return v != 0;
+
+    FILE *p = popen("/system/bin/dumpsys power 2>/dev/null | /system/bin/grep -m1 mWakefulness", "r");
+    if (!p) return 1;
+    char line[128];
+    int on = 1;
+    if (fgets(line, sizeof(line), p)) on = strstr(line, "Awake") != NULL;
+    pclose(p);
+    return on;
+}
+
 /* ============================ /proc 读取 ============================ */
 
 int read_oom_adj(int pid) {
@@ -886,7 +944,10 @@ void scan_round(void) {
         char raw[512];
         if (read_cmdline(pid, raw, sizeof(raw)) != 0) continue;
         if (raw[0] == '/') continue;              /* native 进程 */
-        if (raw[0] == '[') continue;
+        if (raw[0] == '[') continue;              /* 内核线程 */
+        if (raw[0] == '<') continue;              /* zygote 的 <pre-initialized> 之类：
+                                                   * 不是包名，列进列表会变成没有图标、
+                                                   * 点不进去的怪条目 */
 
         char pkg[PKG_LEN];
         normalize_pkg(raw, pkg, sizeof(pkg));
@@ -1094,6 +1155,140 @@ static int am_command(const char *sub, const char *pkg) {
     return ok;
 }
 
+/* ============================ recents task 清理 ============================ */
+
+/* 找出该包在 recents 里的 RootTask id。
+ * `cmd activity stack list` 输出形如：
+ *   RootTask id=21531 bounds=[...]
+ *     taskId=21531: com.github.android/.main.MainActivity bounds=... visible=false
+ * 同一个 RootTask 下可能挂多个 task，取第一个匹配该包的即可。 */
+static int find_root_task(const char *pkg, int *out) {
+    FILE *p = popen("/system/bin/cmd activity stack list 2>/dev/null", "r");
+    if (!p) return 0;
+    char line[1024];
+    int cur = 0, found = 0;
+    size_t plen = strlen(pkg);
+    while (fgets(line, sizeof(line), p)) {
+        if (!strncmp(line, "RootTask id=", 12)) { cur = atoi(line + 12); continue; }
+        const char *t = strstr(line, "taskId=");
+        if (!t || cur <= 0) continue;
+        t += 7;
+        const char *colon = strchr(t, ':');
+        if (!colon) continue;
+        const char *name = colon + 1;
+        while (*name == ' ') name++;
+        if (!strncmp(name, pkg, plen) && name[plen] == '/') { *out = cur; found = 1; break; }
+    }
+    pclose(p);
+    return found;
+}
+
+/* 清掉该应用的 recents task —— 等价于用户在后台卡片里把它划掉。
+ * 为什么普通清理也要做：SIGKILL 只结束进程，Activity 的 task 记录还留在 recents，
+ * 下次打开会恢复上次的页面（数据重新加载），用户会以为「根本没杀掉」。
+ * 清掉 task 之后下一次启动才是全新进程 + 主界面。
+ * 这里不跑 am force-stop：那会置 FLAG_STOPPED、连推送都收不到，属于 force_stop 档。 */
+static int remove_task_for_pkg(const char *pkg) {
+    if (!pkg || !*pkg) return 0;
+    int root = 0;
+    if (!find_root_task(pkg, &root)) return 0;
+    char cmd[96];
+    snprintf(cmd, sizeof(cmd), "/system/bin/cmd activity stack remove %d 2>&1", root);
+    FILE *p = popen(cmd, "r");
+    int ok = 0;
+    char out[192] = "";
+    if (p) {
+        size_t got = fread(out, 1, sizeof(out) - 1, p);
+        out[got] = '\0';
+        int rc = pclose(p);
+        ok = WIFEXITED(rc) && WEXITSTATUS(rc) == 0;
+    }
+    log_msg("task remove pkg=%s root=%d ok=%d out=%.80s", pkg, root, ok, out);
+    return ok;
+}
+
+/* ---- 清理长时间闲置的 recents task ----
+ *
+ * kill_package 只在「应用冻结超时」这条路上跑。应用如果被系统自己杀掉
+ * （内存回收、Doze、厂商策略），我们根本不经过那里，recents 里的 task 会原样
+ * 留着，下次点图标恢复的还是上次的页面 —— 用户看到的就是
+ * 「放了一晚上，打开还是之前的界面」。这里按 dumpsys activity recents 里的
+ * inactive 时长来清，跟冻结与否无关。 */
+
+/* 解析 "* Recent #3: Task{60d2317 #2694 type=standard A=10349:com.xxx}"
+ * 注意 Recent 后面那个 #3 是列表序号，不是 task id，必须取 Task{ 里的。 */
+static void parse_task_header(const char *line, int *id, char *pkg, size_t pn, int *is_home) {
+    *id = 0; *is_home = 0;
+    if (pn) pkg[0] = '\0';
+    const char *t = strstr(line, "Task{");
+    if (!t) return;
+    const char *h = strchr(t, '#');
+    if (!h) return;
+    *id = atoi(h + 1);
+    if (*id <= 0) { *id = 0; return; }
+    if (strstr(line, "type=home")) { *is_home = 1; *id = 0; return; }
+    const char *a = strstr(line, " A=");
+    const char *i = strstr(line, " I=");
+    const char *s = a ? a + 3 : (i ? i + 3 : NULL);
+    if (!s) { *id = 0; return; }
+    const char *colon = strchr(s, ':');
+    if (colon) s = colon + 1;
+    size_t n = 0;
+    while (s[n] && s[n] != '/' && s[n] != '}' && s[n] != ' ' && s[n] != '\n' && n + 1 < pn) {
+        pkg[n] = s[n]; n++;
+    }
+    pkg[n] = '\0';
+    if (!pkg[0]) *id = 0;
+}
+
+static int remove_task_by_id(int id, const char *pkg) {
+    char cmd[96];
+    snprintf(cmd, sizeof(cmd), "/system/bin/cmd activity stack remove %d 2>&1", id);
+    FILE *p = popen(cmd, "r");
+    int ok = 0;
+    char out[128] = "";
+    if (p) {
+        size_t got = fread(out, 1, sizeof(out) - 1, p);
+        out[got] = '\0';
+        int rc = pclose(p);
+        ok = WIFEXITED(rc) && WEXITSTATUS(rc) == 0;
+    }
+    log_msg("task idle remove pkg=%s id=%d ok=%d out=%.60s", pkg, id, ok, out);
+    return ok;
+}
+
+static void sweep_idle_tasks(void) {
+    if (g_cfg.task_idle_sec <= 0 || g_cfg.dry_run) return;
+    FILE *p = popen("/system/bin/dumpsys activity recents 2>/dev/null", "r");
+    if (!p) return;
+
+    char line[1024];
+    char pkg[PKG_LEN] = "";
+    int id = 0, idle = -1, is_home = 0, removed = 0;
+
+    while (fgets(line, sizeof(line), p)) {
+        if (strstr(line, "* Recent #")) {
+            if (id > 0 && idle >= g_cfg.task_idle_sec && !pkg_is_hard_protected(pkg) &&
+                strcmp(pkg, "com.yg.appkiller") != 0 &&
+                !pkg_in_list2(g_protect, g_protect_n, pkg))
+                removed += remove_task_by_id(id, pkg);
+            id = 0; idle = -1; is_home = 0;
+            parse_task_header(line, &id, pkg, sizeof(pkg), &is_home);
+            continue;
+        }
+        if (id > 0 && idle < 0) {
+            const char *ia = strstr(line, "inactive for ");
+            if (ia) idle = atoi(ia + 13);
+        }
+    }
+    if (id > 0 && idle >= g_cfg.task_idle_sec && !pkg_is_hard_protected(pkg) &&
+        strcmp(pkg, "com.yg.appkiller") != 0 &&
+        !pkg_in_list2(g_protect, g_protect_n, pkg))
+        removed += remove_task_by_id(id, pkg);
+    pclose(p);
+    if (removed) log_msg("task idle sweep removed=%d threshold=%ds", removed, g_cfg.task_idle_sec);
+}
+
 /* ============================ force_stop 压制窗口 ============================ */
 /*
  * 为什么单纯 am force-stop 不够：
@@ -1228,6 +1423,29 @@ static void thaw_pid(int pid) {
     if (!f) return;
     fprintf(f, "%d", pid);
     fclose(f);
+}
+
+/* 把该包所有冻结进程解冻，但不暂停。
+ * 删 recents task 走 AMS，AMS 要通知进程 onTaskRemoved；进程在 greeze/freezer
+ * 里冻着就完全收不到，cmd activity stack remove 照样 exit 0，卡片却纹丝不动。
+ * 单独抽出来是为了在 remove_task_for_pkg 之前留一个可调度窗口。 */
+static void thaw_pkg_procs(const char *pkg) {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        int pid = atoi(e->d_name);
+        if (pid <= 1) continue;
+        char raw[512];
+        if (read_cmdline(pid, raw, sizeof(raw)) != 0) continue;
+        if (raw[0] == '/') continue;
+        char pk[PKG_LEN];
+        normalize_pkg(raw, pk, sizeof(pk));
+        if (!pkg_proc_match(pkg, pk)) continue;
+        thaw_pid(pid);
+    }
+    closedir(d);
 }
 
 /* 定义在下面：sweep_rounds() 要调它，但它在文件里排得更后 */
@@ -1423,16 +1641,33 @@ int kill_package(const char *pkg, const char *scope, const char *mode,
      * ServiceRecord 把 :push / :remote 拉起来，而我们扫到它们时它们已经是新进程，
      * 于是日志上写着「杀 3 个」，实际还剩 1 个在跑。先 STOP 就堵住这个洞。 */
     int pids[MAX_PROCS];
+    /* 先清 recents task，再按住进程 —— 顺序反过来就删不掉：
+     * 进程被 SIGSTOP 冻住后不响应 AMS 的 task 移除请求，命令退出码还是 0、
+     * 日志照样打 task removed，但 dumpsys recents 里卡片原封不动。
+     * 实测同一条 cmd activity stack remove，进程正常时秒删。 */
+    int task_gone = 0;
+    if (!dry_run && strcmp(mode, "force_stop")) {
+        thaw_pkg_procs(pkg);
+        usleep(100000);            /* 让被冻结的进程回到可调度状态，AMS 才联系得上 */
+        task_gone = remove_task_for_pkg(pkg);
+    }
     int n = stop_pkg_procs(pkg, scope, pids, MAX_PROCS, pidlist, pidn, dry_run);
     if (dry_run) return n > 0;
 
     if (n == 0) {
+        /* 删 task 时 AMS 往往已经把进程一起收了，这时没进程可杀是正常结局，
+         * 不是「没匹配到」；单独记一条，日志里不要写成 no-match。 */
+        if (task_gone) {
+            log_msg("task-only clean pkg=%s (procs gone with task)", pkg);
+            return 1;
+        }
         /* 没有可暂停的进程（全在前台 / 全被 skip / 根本不在这台设备）。
          * force_stop 与 am_kill 仍要走一次 am —— 它们能处理"进程此刻恰好不存在，
          * 但系统还挂着它的 ServiceRecord"的情况，这也是这两个档存在的意义。 */
         if (!strcmp(mode, "am_kill") || !strcmp(mode, "force_stop")) {
             int ok = am_command(!strcmp(mode, "am_kill") ? "kill" : "force-stop", pkg);
             if (!strcmp(mode, "force_stop")) hold_begin(pkg);
+            else remove_task_for_pkg(pkg);   /* am_kill 也是「划卡片」语义，顺手清 task */
             usleep(300000);
             int left = sweep_rounds(pkg, scope, killed, NULL, 0, 3);
             if (left) log_msg("sweep pkg=%s survivors killed=%d", pkg, killed ? *killed : 0);
@@ -1469,6 +1704,7 @@ int kill_package(const char *pkg, const char *scope, const char *mode,
         if (killed) (*killed)++;
     }
     log_msg("stopped+kill pkg=%s procs=%d mode=%s", pkg, n, mode);
+
 
     if (!strcmp(mode, "force_stop")) {
         am_command("force-stop", pkg);
@@ -1610,11 +1846,11 @@ void write_state(void) {
     fprintf(f, "  \"uptime_sec\": %lld,\n", now - g_start_mono);
     fprintf(f, "  \"pid\": %d,\n", (int)getpid());
     fprintf(f, "  \"config\": {\"timeout_sec\": %d, \"blacklist_timeout_sec\": %d, "
-               "\"force_stop_hold_sec\": %d, \"interval_ms\": %d, "
+               "\"force_stop_hold_sec\": %d, \"interval_ms\": %d, \"interval_now_ms\": %d, "
                "\"kill_mode\": \"%s\", \"kill_scope\": \"%s\", \"dry_run\": %d, \"active_adj\": %d, "
                "\"protect_count\": %d},\n",
             g_cfg.timeout_sec, g_cfg.blacklist_timeout_sec, g_cfg.force_stop_hold_sec,
-            g_cfg.interval_ms, g_cfg.kill_mode,
+            g_cfg.interval_ms, g_active_interval_ms, g_cfg.kill_mode,
             g_cfg.kill_scope, g_cfg.dry_run, g_cfg.active_adj, g_protect_n);
 
     fprintf(f, "  \"watching\": [");
@@ -2224,6 +2460,7 @@ static int run_daemon(void) {
             ctl_fd >= 0 ? g_cfg.ctl_port : 0);
 
     long long last_state = 0;
+    long long last_task_sweep = 0;
     while (!g_stop) {
         if (g_reload) {
             g_reload = 0;
@@ -2248,14 +2485,48 @@ static int run_daemon(void) {
         }
 
         long long now = mono_sec();
+
+        /* 闲置 task 清扫：60 秒一次就够（dumpsys 本身要跑几十毫秒）。
+         * 独立于冻结计时 —— 应用被系统自己杀掉时不会经过 kill_package。 */
+        if (g_cfg.enable && now - last_task_sweep >= 60) {
+            sweep_idle_tasks();
+            last_task_sweep = now;
+        }
+
+        /* 动态扫描频率：亮屏走 interval_ms（0.1Hz），息屏持续 screen_off_delay_sec
+         * 秒之后降到 interval_screen_off_ms（0.01Hz）。亮屏立刻恢复高档 ——
+         * 用户点亮屏幕就是要看界面，这时还按 100 秒一轮会显得整个 App 卡死。 */
+        int screen_on = screen_is_on();
+        if (screen_on) {
+            g_screen_off_since = 0;
+        } else if (g_screen_off_since == 0) {
+            g_screen_off_since = now;
+        }
+        int ms;
+        if (!screen_on && g_screen_off_since > 0 &&
+            (now - g_screen_off_since) >= g_cfg.screen_off_delay_sec)
+            ms = g_cfg.interval_screen_off_ms;
+        else
+            ms = g_cfg.interval_ms;
+        if (ms < 200) ms = 200;
+        g_active_interval_ms = ms;
+
         int si = g_cfg.state_interval_sec > 0 ? g_cfg.state_interval_sec : 5;
         if (now - last_state >= si) {
             write_state();
             last_state = now;
         }
 
-        int ms = g_cfg.interval_ms > 0 ? g_cfg.interval_ms : 2000;
-        ctl_pump(ms);
+        /* 分段睡：息屏时一轮要睡 100 秒，一次睡满会让用户点亮屏幕后
+         * 第一轮扫描最多迟 100 秒，界面看起来像卡死。每 5 秒回来看一眼屏幕，
+         * 亮了就提前结束睡眠，下一轮立刻按亮屏间隔跑。 */
+        int remain = ms;
+        while (remain > 0 && !g_stop) {
+            int slice = remain > 5000 ? 5000 : remain;
+            ctl_pump(slice);
+            remain -= slice;
+            if (remain > 0 && screen_is_on()) break;
+        }
     }
 
     if (ctl_fd >= 0) close(ctl_fd);

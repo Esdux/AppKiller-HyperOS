@@ -59,8 +59,8 @@ private val KILL_MODE_LABELS = listOf("sigkill", "am kill", "force stop")
 // 三档的实际差别（写在控件下方的小字）：
 //   先说「能不能挡住系统重启」，再说「应用有没有机会收尾」，最后才是副作用。
 //   用户选这一项时真正关心的是前两句。
-private val KILL_MODE_HINT = "sigkill 直接断进程，最快；am kill 先让应用自己退出再补刀；" +
-    "force stop 杀完还会阻止系统重新拉起它，推送类应用可能收不到消息。"
+private val KILL_MODE_HINT = "sigkill 直接断进程并清掉后台卡片，下次打开是全新进程和主界面；" +
+    "am kill 先让应用自己退出再补刀；force stop 杀完还会阻止系统重新拉起它，推送类应用可能收不到消息。"
 
 /**
  * 超时档位：分钟。给固定档位而不是滑杆，是因为这个值只有「几分钟」和「半小时以上」两档体感。

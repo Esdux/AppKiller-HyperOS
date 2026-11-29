@@ -14,7 +14,7 @@
 
 #include <stddef.h>
 
-#define APPKILLERD_VERSION "1.0"
+#define APPKILLERD_VERSION "1.2"
 
 #define MAX_PROCS      4096
 #define MAX_PKGS        768
@@ -38,7 +38,10 @@ typedef struct {
     int  timeout_sec;
     int  blacklist_timeout_sec;    /* 黑名单专属清理时间：命中黑名单就用它，不等全局 */
     int  force_stop_hold_sec;      /* force_stop 的压制窗口：这段时间内持续阻止系统拉起 */
-    int  interval_ms;
+    int  interval_ms;              /* 亮屏时的扫描间隔（0.1Hz = 10000ms） */
+    int  interval_screen_off_ms;   /* 息屏降频后的扫描间隔（0.01Hz = 100000ms） */
+    int  screen_off_delay_sec;     /* 息屏持续多久后才降频 */
+    int  task_idle_sec;            /* recents task 闲置多久后清掉，0 = 关闭 */
     int  active_adj;
     int  min_uid;
     int  max_kill_per_round;
